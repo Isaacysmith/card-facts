@@ -1,0 +1,55 @@
+# Signs each new card-facts.sealed.
+# When card-facts.sealed changes on main, this signs it and puts card-facts.signed beside it, which is the file the app gets.
+# It can't read what's inside, so the writer checks the facts before encrypting them. Here only the first line is checked. If anything fails, the app keeps what it has.
+# Needs an environment called "signing" that only main may use, holding the secret FACTS_PRIVATE_KEY.
+name: Sign card facts
+on:
+  push:
+    branches: [main]
+    paths: [card-facts.sealed]
+permissions:
+  contents: write
+concurrency: publish
+jobs:
+  sign:
+    runs-on: ubuntu-24.04
+    environment: signing
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check, sign and verify
+        env:
+          FACTS_PRIVATE_KEY: ${{ secrets.FACTS_PRIVATE_KEY }}
+          PUBLIC_KEY: UronD838InmmBiXzeFOjnNlM7J5Z/gUrXXMCUmdBbyg=
+        run: |
+          python3 - <<'PY'
+          import base64, os, re, subprocess, sys, tempfile
+          def version(line):
+              m = re.fullmatch(rb'MooseCards sealed 1 card-facts (20\d{8}) [0-9a-f]{16}', line)
+              return int(m[1]) if m else sys.exit('Not a sealed card facts file')
+          body = open('card-facts.sealed', 'rb').read(); lines = body.split(b'\n')
+          new = version(lines[0])
+          if len(lines) != 3 or lines[2] or not re.fullmatch(rb'[A-Za-z0-9+/]{80,}={0,2}', lines[1]) or len(body) > 4_900_000: sys.exit('Not a whole sealed file')
+          if os.path.exists('card-facts.signed'):
+              old = version(open('card-facts.signed', 'rb').read().split(b'\n')[1])
+              if new <= old: sys.exit(f'Version {new} is not above {old}')
+          private = base64.b64decode(os.environ['FACTS_PRIVATE_KEY'].strip()); public = base64.b64decode(os.environ['PUBLIC_KEY'])
+          if len(private) != 32 or len(public) != 32: sys.exit('The signing key is missing or not whole')
+          with tempfile.TemporaryDirectory() as t:
+              def put(name, data):
+                  with os.fdopen(os.open(f'{t}/{name}', os.O_WRONLY | os.O_CREAT, 0o600), 'wb') as f: f.write(data)
+                  return f'{t}/{name}'
+              key = put('key', bytes.fromhex('302e020100300506032b657004220420') + private); pub = put('pub', bytes.fromhex('302a300506032b6570032100') + public)
+              run = lambda *a: subprocess.run(['openssl', 'pkeyutl', *a, '-rawin', '-keyform', 'DER', '-in', 'card-facts.sealed'], capture_output=True)
+              if run('-sign', '-inkey', key, '-out', f'{t}/sig').returncode: sys.exit('OpenSSL could not sign it')
+              if run('-verify', '-pubin', '-inkey', pub, '-sigfile', f'{t}/sig').returncode: sys.exit('The secret does not match the public key above')
+              sig = open(f'{t}/sig', 'rb').read()
+          open('card-facts.signed', 'wb').write(b'MooseCards facts ' + base64.b64encode(sig) + b'\n' + body); print('Signed', new)
+          PY
+      - name: Publish
+        run: |
+          git config user.name "card-facts"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add card-facts.signed
+          git commit -m "Signed"
+          git push
